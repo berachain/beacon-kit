@@ -62,7 +62,7 @@ jobs:
             runs-on: ubuntu-latest
           - arch: arm64
             target-os: darwin
-            runs-on: macos-14
+            runs-on: macos-15
         build:
           - binary: beacond
     runs-on: ${{ matrix.configs.runs-on }}
