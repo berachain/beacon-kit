@@ -1,7 +1,8 @@
 # Security Policy
 
 This policy covers the Berachain network and projects maintained by Berachain,
-including Beacon Kit, smart contracts, websites, and applications.
+including Beacon Kit, `bera-reth`, Berachain’s CometBFT fork, smart contracts,
+websites, and applications.
 
 ## Reporting a Vulnerability
 
