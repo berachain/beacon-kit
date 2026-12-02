@@ -3,7 +3,7 @@ module github.com/berachain/beacon-kit
 go 1.26.11
 
 replace (
-	github.com/cometbft/cometbft => github.com/berachain/cometbft v0.0.0-20260930102528-74fe6b551fc9
+	github.com/cometbft/cometbft => github.com/berachain/cometbft v0.0.0-20261111141236-77702b71815b
 	github.com/karalabe/ssz => github.com/berachain/karalabe-ssz v0.3.0-alpha.0
 )
 
