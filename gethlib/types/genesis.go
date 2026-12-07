@@ -237,11 +237,7 @@ func hashAlloc(ga *types.GenesisAlloc, isUBT bool) (common.Hash, error) {
 	// as such.
 	var config *triedb.Config
 	if isUBT {
-		config = &triedb.Config{
-			PathDB:            pathdb.Defaults,
-			IsUBT:             true,
-			BinTrieGroupDepth: triedb.UBTDefaults.BinTrieGroupDepth,
-		}
+		config = &triedb.Config{PathDB: pathdb.Defaults, IsPBT: true}
 	}
 	// Create an ephemeral in-memory database for computing hash,
 	// all the derived states will be discarded to not pollute disk.
