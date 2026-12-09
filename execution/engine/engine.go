@@ -34,11 +34,23 @@ import (
 	"github.com/berachain/beacon-kit/primitives/common"
 	"github.com/cenkalti/backoff/v5"
 	cmtcfg "github.com/cometbft/cometbft/config"
+	lru "github.com/hashicorp/golang-lru/v2"
 )
 
 // consensusPhaseBudgetFraction sizes the retry budget of the bounded phases
 // as a share of the matching CometBFT timeout.
 const consensusPhaseBudgetFraction = 0.75
+
+const (
+	// sentPayloadsSize is how many delivered payloads the engine keeps to
+	// hand back to an EL that lost them. More than a few, since a height can
+	// verify several proposals.
+	sentPayloadsSize = 8
+	// maxResendDepth is how many blocks back from the requested one the
+	// engine sends again. It bounds the extra calls when the EL is syncing
+	// for another reason.
+	maxResendDepth = 3
+)
 
 // Engine is Beacon-Kit's implementation of the `ExecutionEngine`
 // from the Ethereum 2.0 Specification.
@@ -60,6 +72,8 @@ type Engine struct {
 	// interrupts an ABCI handler.
 	buildBudget    time.Duration
 	validateBudget time.Duration
+	// sentPayloads holds the latest payloads the EL accepted, by block hash.
+	sentPayloads *lru.Cache[common.ExecutionHash, ctypes.NewPayloadRequest]
 }
 
 // New creates a new Engine. The PhaseBuild and PhaseValidate retry budgets are
@@ -85,12 +99,17 @@ func New(
 			consensusCfg.TimeoutPropose, consensusCfg.TimeoutPrevote,
 		))
 	}
+	sentPayloads, err := lru.New[common.ExecutionHash, ctypes.NewPayloadRequest](sentPayloadsSize)
+	if err != nil {
+		panic(err)
+	}
 	ee := &Engine{
 		ec:             engineClient,
 		logger:         logger,
 		metrics:        newEngineMetrics(telemtrySink, logger),
 		buildBudget:    time.Duration(float64(consensusCfg.TimeoutPropose) * consensusPhaseBudgetFraction),
 		validateBudget: time.Duration(float64(consensusCfg.TimeoutPrevote) * consensusPhaseBudgetFraction),
+		sentPayloads:   sentPayloads,
 	}
 	ee.logRetryBudgets(consensusCfg.TimeoutPropose, consensusCfg.TimeoutPrevote)
 	return ee
@@ -166,6 +185,7 @@ func (ee *Engine) NotifyForkchoiceUpdate(
 		ctx,
 		func() (*engineprimitives.PayloadID, error) {
 			retrying = false
+			attemptDeadline := time.Now().Add(ee.ec.GetRPCTimeout())
 			ee.metrics.markNotifyForkchoiceUpdateCalled(hasPayloadAttributes)
 			payloadID, err := ee.ec.ForkchoiceUpdated(
 				ctx, req.State, req.PayloadAttributes, req.ForkVersion,
@@ -188,6 +208,7 @@ func (ee *Engine) NotifyForkchoiceUpdate(
 			case errors.IsAny(err, engineerrors.ErrSyncingPayloadStatus):
 				ee.logger.Info("NotifyForkchoiceUpdate: EL syncing. Retrying...", "phase", phase)
 				ee.metrics.markForkchoiceUpdateSyncing(req.State, err)
+				ee.resendPayload(ctx, attemptDeadline, req.State.HeadBlockHash)
 				retrying = true
 				return nil, err
 
@@ -252,16 +273,20 @@ func (ee *Engine) NotifyNewPayload(
 		ctx,
 		func() (*common.ExecutionHash, error) {
 			retrying = false
+			attemptDeadline := time.Now().Add(ee.ec.GetRPCTimeout())
 			ee.metrics.markNewPayloadCalled(payloadHash, payloadParentHash)
 			lastValidHash, err := ee.ec.NewPayload(ctx, req)
 
 			switch {
 			case err == nil:
 				ee.metrics.markNewPayloadValid(payloadHash, payloadParentHash)
+				ee.sentPayloads.Add(payloadHash, req)
 				return lastValidHash, nil
 
 			case errors.IsAny(err, engineerrors.ErrSyncingPayloadStatus, engineerrors.ErrAcceptedPayloadStatus):
 				ee.metrics.markNewPayloadAcceptedSyncingPayloadStatus(err, payloadHash, payloadParentHash)
+				// The EL may have lost the parent, which makes it answer SYNCING.
+				ee.resendPayload(ctx, attemptDeadline, payloadParentHash)
 				// Finalize/Startup accept SYNCING because the caller sends an
 				// FCU to this payload next, which makes the EL sync (see the
 				// PhaseFinalize doc). The verifying phases must retry until
@@ -274,6 +299,7 @@ func (ee *Engine) NotifyNewPayload(
 						"blockNum", req.GetExecutionPayload().GetNumber(),
 						"blockHash", payloadHash,
 					)
+					ee.sentPayloads.Add(payloadHash, req)
 					return &common.ExecutionHash{}, nil
 				}
 				ee.logger.Info(
@@ -332,6 +358,40 @@ func (ee *Engine) NotifyNewPayload(
 		err = ee.budgetExhausted(ctx, err, phase)
 	}
 	return err
+}
+
+// resendPayload sends the payload with the given block hash to the EL again,
+// if the engine delivered it before. The EL keeps a payload in memory until
+// it persists the block, so a restart can lose it.
+//
+// It is best effort and the caller keeps retrying its own call. The deadline
+// is the one of the caller's attempt, so an attempt still takes at most one
+// RPC timeout.
+func (ee *Engine) resendPayload(ctx context.Context, deadline time.Time, hash common.ExecutionHash) {
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	ee.resendPayloadChain(ctx, hash, maxResendDepth)
+}
+
+// resendPayloadChain sends the payload with the given block hash again and
+// reports whether the EL has the block now. If the EL is missing the parent
+// as well, it sends the parent first, up to depth blocks.
+func (ee *Engine) resendPayloadChain(ctx context.Context, hash common.ExecutionHash, depth int) bool {
+	req, ok := ee.sentPayloads.Get(hash)
+	if !ok || depth == 0 {
+		return false
+	}
+	_, err := ee.ec.NewPayload(ctx, req)
+	if errors.IsAny(err, engineerrors.ErrSyncingPayloadStatus, engineerrors.ErrAcceptedPayloadStatus) &&
+		ee.resendPayloadChain(ctx, req.GetExecutionPayload().GetParentHash(), depth-1) {
+		// The EL has the parent now, so it can take this payload.
+		_, err = ee.ec.NewPayload(ctx, req)
+	}
+	if err != nil {
+		return false
+	}
+	ee.metrics.markPayloadResent(hash)
+	return true
 }
 
 // budgetExhausted wraps the error of a retry loop that gave up on a retryable

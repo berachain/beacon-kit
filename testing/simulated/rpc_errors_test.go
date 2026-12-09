@@ -35,6 +35,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/berachain/beacon-kit/chain"
 	"github.com/berachain/beacon-kit/execution/client"
 	"github.com/berachain/beacon-kit/execution/client/ethclient"
 	"github.com/berachain/beacon-kit/execution/engine"
@@ -287,26 +288,35 @@ func isForkchoiceUpdatedMethod(method string) bool {
 	return false
 }
 
-type RPCErrorProxySuite struct {
+// rpcProxyNode is a test node that reaches its execution client through an
+// rpcErrorProxy. Suites embed it and call setup from SetupTest.
+type rpcProxyNode struct {
 	suite.Suite
 	simulated.SharedAccessors
 	errProxy       *rpcErrorProxy
 	errProxyServer *httptest.Server
 }
 
+type RPCErrorProxySuite struct {
+	rpcProxyNode
+}
+
 func TestRPCErrorProxySuite(t *testing.T) {
 	suite.Run(t, new(RPCErrorProxySuite))
 }
 
-// SetupTest inserts a proxy in between the node and execution client,
-// to enable injection and testing of JSON-RPC errors.
 func (s *RPCErrorProxySuite) SetupTest() {
+	s.setup(simulated.ProvideSimulationChainSpec)
+}
+
+// setup inserts a proxy in between the node and execution client,
+// to enable injection and testing of JSON-RPC errors.
+func (s *rpcProxyNode) setup(chainSpecFunc func() (chain.Spec, error)) {
 	s.CtxApp, s.CtxAppCancelFn = context.WithCancel(context.Background())
 	s.CtxComet = context.TODO()
 	s.HomeDir = s.T().TempDir()
 
 	const elGenesisPath = "./el-genesis-files/eth-genesis.json"
-	chainSpecFunc := simulated.ProvideSimulationChainSpec
 	chainSpec, err := chainSpecFunc()
 	s.Require().NoError(err)
 	configs, genesisValidatorsRoot := simulated.InitializeHomeDirs(s.T(), chainSpec, elGenesisPath, s.HomeDir)
@@ -357,7 +367,7 @@ func (s *RPCErrorProxySuite) SetupTest() {
 	s.Require().NoError(err)
 }
 
-func (s *RPCErrorProxySuite) TearDownTest() {
+func (s *rpcProxyNode) TearDownTest() {
 	s.errProxyServer.Close()
 	s.CleanupTest(s.T())
 }
@@ -390,7 +400,7 @@ func (pp preparedProposal) finalizeRequest() *types.RequestFinalizeBlock {
 }
 
 // initChain initializes the chain and returns the address of the node.
-func (s *RPCErrorProxySuite) initChain() []byte {
+func (s *rpcProxyNode) initChain() []byte {
 	s.T().Helper()
 
 	s.InitializeChain(s.T(), 1)
@@ -402,7 +412,7 @@ func (s *RPCErrorProxySuite) initChain() []byte {
 
 // prepareProposal initializes the chain, finalizes every block below height
 // and prepares a proposal for height.
-func (s *RPCErrorProxySuite) prepareProposal(height int64) preparedProposal {
+func (s *rpcProxyNode) prepareProposal(height int64) preparedProposal {
 	s.T().Helper()
 
 	const firstHeight = 1
