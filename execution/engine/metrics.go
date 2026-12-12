@@ -62,6 +62,12 @@ func (em *engineMetrics) markNewPayloadCalled(
 	)
 }
 
+// markPayloadResent logs and counts a payload the EL had lost and took again.
+func (em *engineMetrics) markPayloadResent(payloadHash common.ExecutionHash) {
+	em.logger.Info("EL syncing, sent delivered payload again", "payload_block_hash", payloadHash)
+	em.sink.IncrementCounter("beacon_kit.execution.engine.payload_resent")
+}
+
 // markNewPayloadValid increments the counter for valid payloads.
 func (em *engineMetrics) markNewPayloadValid(
 	payloadHash common.ExecutionHash,
