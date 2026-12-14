@@ -54,6 +54,9 @@ func (s *Service) handleQueryStore(path []string, req *abci.RequestQuery) abci.R
 	if err != nil {
 		return queryResult(err)
 	}
+	if resp == nil {
+		return queryResult(errorsmod.Wrap(sdkerrors.ErrLogic, "store returned nil query response"))
+	}
 	resp.Height = req.Height
 
 	return abci.ResponseQuery(*resp)
